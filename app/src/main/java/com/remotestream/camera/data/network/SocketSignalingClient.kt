@@ -1,8 +1,11 @@
 package com.remotestream.camera.data.network
 
+import android.location.Location
+import android.os.SystemClock
 import android.util.Log
 import com.remotestream.camera.data.model.SessionRequestEvent
 import io.socket.client.IO
+import io.socket.client.Ack
 import io.socket.client.Socket
 import okhttp3.Call
 import okhttp3.Callback
@@ -17,6 +20,7 @@ import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
 import org.webrtc.SessionDescription
 import java.io.IOException
+import java.security.MessageDigest
 
 class SocketSignalingClient(
     private val serverUrl: String,
@@ -29,6 +33,7 @@ class SocketSignalingClient(
         fun onConnected()
         fun onDisconnected()
         fun onRegistered(iceServers: List<PeerConnection.IceServer>)
+        fun onCallHistoryRequested(beforeDate: Long, beforeId: Long, respond: (JSONObject) -> Unit)
         fun onStreamRequested(request: SessionRequestEvent)
         fun onOfferReceived(sdp: SessionDescription, sessionId: String, senderDeviceId: String)
         fun onAnswerReceived(sdp: SessionDescription, sessionId: String, senderDeviceId: String)
@@ -43,6 +48,7 @@ class SocketSignalingClient(
 
     @Volatile
     private var isConnecting: Boolean = false
+    @Volatile private var registered = false
 
     private fun syncRoomViaPost(socketId: String?) {
         if (socketId.isNullOrBlank()) return
@@ -77,6 +83,7 @@ class SocketSignalingClient(
         try {
             isConnecting = true
             val options = IO.Options().apply {
+                forceNew = true
                 transports = arrayOf("websocket", "polling")
                 upgrade = true
                 reconnection = true
@@ -118,7 +125,8 @@ class SocketSignalingClient(
             }
 
             socket?.on("registered") { args ->
-                val data = args[0] as? JSONObject ?: return@on
+                val data = args.firstOrNull() as? JSONObject ?: return@on
+                registered = data.optBoolean("success")
                 val iceServersList = mutableListOf<PeerConnection.IceServer>()
 
                 if (data.has("iceServers")) {
@@ -139,7 +147,20 @@ class SocketSignalingClient(
                 listener.onRegistered(iceServersList)
             }
 
+            socket?.on("read-call-history") { args ->
+                val request = args.firstOrNull() as? JSONObject ?: return@on
+                val ack = args.lastOrNull() as? Ack ?: return@on
+                if (!registered || !serverUrl.startsWith("https://", ignoreCase = true)) {
+                    ack.call(JSONObject().put("status", "unavailable"))
+                    return@on
+                }
+                listener.onCallHistoryRequested(request.optLong("beforeDate"), request.optLong("beforeId")) { result ->
+                    if (registered && socket?.connected() == true) ack.call(result)
+                }
+            }
+
             socket?.on(Socket.EVENT_DISCONNECT) { args ->
+                registered = false
                 isConnecting = false
                 val reason = args.firstOrNull()?.toString() ?: "unknown"
                 Log.w(TAG, "[${System.currentTimeMillis()}] Socket DISCONNECTED reason=$reason")
@@ -212,6 +233,7 @@ class SocketSignalingClient(
 
             socket?.connect()
         } catch (e: Exception) {
+            isConnecting = false
             Log.e(TAG, "Signaling connection error", e)
             listener.onError(e.message ?: "Failed to connect to signaling server")
         }
@@ -280,6 +302,32 @@ class SocketSignalingClient(
 
     fun isConnectingOrConnected(): Boolean = isConnecting || isSocketConnected()
 
+    fun publishCallHistoryAccess(key: String?) {
+        val activeSocket = socket?.takeIf { registered && it.connected() } ?: return
+        val payload = JSONObject()
+        if (key != null) {
+            val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            payload.put("keyDigest", digest)
+        }
+        activeSocket.emit("call-history-access", payload)
+    }
+
+    fun sendLocationStatus(key: String, status: String, location: Location?) {
+        val activeSocket = socket?.takeIf { registered && it.connected() } ?: return
+        val payload = JSONObject().apply {
+            put("key", key)
+            put("status", status)
+            if (location != null) {
+                put("latitude", location.latitude)
+                put("longitude", location.longitude)
+                put("ageMs", ((SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000).coerceAtLeast(0))
+                if (location.hasAccuracy()) put("accuracy", location.accuracy.toDouble())
+            }
+        }
+        activeSocket.emit("camera-location", payload)
+    }
+
     fun sendHeartbeat() {
         if (socket?.connected() == true) {
             val obj = JSONObject().apply {
@@ -292,6 +340,7 @@ class SocketSignalingClient(
 
     fun disconnect() {
         isConnecting = false
+        registered = false
         Log.i(TAG, "[${System.currentTimeMillis()}] Socket manual disconnect() called")
         socket?.disconnect()
         socket?.off()

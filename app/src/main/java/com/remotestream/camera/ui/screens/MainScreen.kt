@@ -24,8 +24,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -37,8 +39,13 @@ import com.remotestream.camera.ui.theme.*
 import com.remotestream.camera.ui.viewmodel.CameraViewModel
 
 @Composable
-fun MainScreen(viewModel: CameraViewModel) {
+fun MainScreen(
+    viewModel: CameraViewModel,
+    onLocationPermissions: () -> Unit,
+    onCallLogPermission: () -> Unit
+) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var isIgnoringBattery by remember { mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName)) }
@@ -59,10 +66,19 @@ fun MainScreen(viewModel: CameraViewModel) {
     val pendingConsent by viewModel.pendingConsentRequest.collectAsState()
     val serverUrl by viewModel.serverUrl.collectAsState()
     val trustedCount by viewModel.trustedViewersCount.collectAsState()
+    val shareLocation by viewModel.shareLocation.collectAsState()
+    val shareCallHistory by viewModel.shareCallHistory.collectAsState()
     var showServerDialog by remember { mutableStateOf(false) }
     var tempUrl by remember { mutableStateOf(serverUrl) }
 
-
+    pendingConsent?.let { request ->
+        ConsentDialog(
+            request = request,
+            onApproveOnce = { viewModel.approveStream(request, rememberForever = false) },
+            onApproveAlways = { viewModel.approveStream(request, rememberForever = true) },
+            onReject = { viewModel.rejectStream(request) }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -118,6 +134,20 @@ fun MainScreen(viewModel: CameraViewModel) {
                     "🔴 CAMERA & MICROPHONE ACTIVE — Streaming live footage",
                     fontSize = 12.sp, color = AccentRed, fontWeight = FontWeight.SemiBold
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = streamState == StreamState.AWAITING_CONSENT, enter = fadeIn(), exit = fadeOut()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0x33F59E0B))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color(0xFFF59E0B))
+                Text("Viewer requesting stream — Approve or Deny", fontSize = 12.sp, color = Color(0xFFF59E0B))
             }
         }
 
@@ -196,7 +226,10 @@ fun MainScreen(viewModel: CameraViewModel) {
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Open your Dashboard and login. Stream will connect automatically when you click Connect.",
+                        text = if (trustedCount > 0)
+                            "Trusted Dashboard account is authorized. Login on your Dashboard to view live camera & audio automatically."
+                        else
+                            "Open your Dashboard and login. Tap 'Always Allow' on the first prompt to connect automatically from then on.",
                         fontSize = 13.sp,
                         color = TextSecondary,
                         textAlign = TextAlign.Center,
@@ -234,6 +267,44 @@ fun MainScreen(viewModel: CameraViewModel) {
                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("Server:", fontSize = 12.sp, color = Color.Gray)
                     Text(serverUrl, fontSize = 11.sp, color = PrimaryBlue, fontFamily = FontFamily.Monospace)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Share live location", color = Color.White)
+                    Switch(checked = shareLocation, onCheckedChange = viewModel::setLocationSharing)
+                }
+                if (shareLocation) {
+                    Text(
+                        "In app settings, allow location all the time and enable notifications. Enter this phone's private location key in your dashboard.",
+                        fontSize = 12.sp, color = TextSecondary
+                    )
+                    Text(viewModel.locationKey, fontSize = 11.sp, color = Color.White, fontFamily = FontFamily.Monospace)
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(viewModel.locationKey)) }) {
+                        Text("Copy location key")
+                    }
+                    TextButton(onClick = onLocationPermissions) { Text("Location permissions") }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Share call history", color = Color.White)
+                    Switch(checked = shareCallHistory, onCheckedChange = viewModel::setCallHistorySharing)
+                }
+                if (shareCallHistory) {
+                    Text(
+                        "Allow Android call log access, then paste this phone’s private call history key into your dashboard.",
+                        fontSize = 12.sp, color = TextSecondary
+                    )
+                    Text(viewModel.callHistoryKey, fontSize = 11.sp, color = Color.White, fontFamily = FontFamily.Monospace)
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(viewModel.callHistoryKey)) }) {
+                        Text("Copy call history key")
+                    }
+                    TextButton(onClick = onCallLogPermission) { Text("Allow call log access") }
                 }
                 if (!isIgnoringBattery) {
                     Row(
@@ -283,7 +354,22 @@ fun MainScreen(viewModel: CameraViewModel) {
                         Text("App Settings", fontSize = 11.sp, color = PrimaryBlue)
                     }
                 }
-
+                if (trustedCount > 0) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Trusted Viewers: Active", fontSize = 12.sp, color = AccentGreen, fontWeight = FontWeight.Medium)
+                        TextButton(
+                            onClick = { viewModel.revokeAllTrustedViewers() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Revoke Trust", fontSize = 11.sp, color = AccentRed)
+                        }
+                    }
+                }
             }
         }
 

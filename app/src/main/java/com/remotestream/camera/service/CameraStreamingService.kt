@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -35,10 +34,17 @@ class CameraStreamingService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var heartbeatJob: Job? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val sessionManager get() = (application as CameraApp).sessionManager
+    private val locationReporter by lazy { LocationReporter(this, sessionManager) }
+    private var standbyMedia = false
+    private var foregroundReady = false
+    private var locationForeground = false
+    private var locationStatus: String? = null
+    private var streamingViewer: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -62,10 +68,6 @@ class CameraStreamingService : Service() {
             acquire()
         }
 
-        // Ensure signaling socket is initialized & connected directly from Service lifecycle
-        (application as? CameraApp)?.sessionManager?.connectIfNeeded()
-        registerNetworkWatchdog()
-        startHeartbeatLoop()
     }
 
     private fun registerNetworkWatchdog() {
@@ -74,14 +76,14 @@ class CameraStreamingService : Service() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     Log.i(TAG, "[${System.currentTimeMillis()}] Network available — checking signaling socket")
-                    (application as? CameraApp)?.sessionManager?.connectIfNeeded()
+                    sessionManager.connectIfNeeded()
                 }
                 override fun onLost(network: Network) {
                     Log.w(TAG, "[${System.currentTimeMillis()}] Network lost")
                 }
             }
             networkCallback = cb
-            connectivityManager?.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            connectivityManager?.registerDefaultNetworkCallback(cb)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register network callback: ${e.message}")
         }
@@ -91,9 +93,10 @@ class CameraStreamingService : Service() {
         heartbeatJob?.cancel()
         heartbeatJob = serviceScope.launch {
             while (isActive) {
-                delay(15_000L)
+                delay(10_000L)
                 try {
-                    (application as? CameraApp)?.sessionManager?.sendHeartbeatOrReconnect()
+                    sessionManager.sendHeartbeatOrReconnect()
+                    refreshLocation()
                 } catch (e: Exception) {
                     Log.w(TAG, "Heartbeat error: ${e.message}")
                 }
@@ -106,32 +109,31 @@ class CameraStreamingService : Service() {
         when {
             intent?.action == ACTION_STOP -> {
                 stopStreamingService()
-                return START_NOT_STICKY
-            }
-            intent == null || intent.action == ACTION_STANDBY -> {
-                val state = (application as? CameraApp)?.sessionManager?.streamState?.value
-                if (state != StreamState.STREAMING) {
-                    startStandbyForeground()
-                }
-                // Only connect if not already connected (handles START_STICKY restarts cleanly)
-                (application as? CameraApp)?.sessionManager?.connectIfNeeded()
                 return START_STICKY
             }
-            intent.action == ACTION_START_STREAM || intent.hasExtra(EXTRA_VIEWER_NAME) -> {
+            intent?.action == ACTION_START_STREAM -> {
                 val viewerName = intent.getStringExtra(EXTRA_VIEWER_NAME) ?: "Authorized Viewer"
                 val ok = startForegroundStreaming(viewerName)
                 pendingForegroundReady?.complete(ok)
                 pendingForegroundReady = null
-                return START_STICKY
             }
-            else -> {
-                val state = (application as? CameraApp)?.sessionManager?.streamState?.value
-                if (state != StreamState.STREAMING) {
-                    startStandbyForeground()
+            intent?.action == ACTION_REFRESH_LOCATION && foregroundReady -> refreshLocation(force = true)
+            else -> if (streamingViewer == null) {
+                if (intent?.action == ACTION_STANDBY && sessionManager.streamState.value != StreamState.STREAMING) {
+                    standbyMedia = hasCameraAndMicPermissions()
                 }
-                return START_STICKY
+                startStandbyForeground()
             }
         }
+        if (!foregroundReady) {
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        if (networkCallback == null) registerNetworkWatchdog()
+        if (heartbeatJob == null) startHeartbeatLoop()
+        sessionManager.connectIfNeeded()
+        locationReporter.refresh(locationStatus ?: "off", locationForeground)
+        return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -147,7 +149,9 @@ class CameraStreamingService : Service() {
     }
 
     private fun startStandbyForeground() {
+        streamingViewer = null
         createNotificationChannel()
+        locationStatus = locationReporter.status()
         val openIntent = PendingIntent.getActivity(
             this, 1002,
             Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
@@ -156,7 +160,7 @@ class CameraStreamingService : Service() {
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("CamGuard • Ready")
-            .setContentText("Connected in standby — waiting for trusted viewer")
+            .setContentText(standbyText())
             .setSmallIcon(android.R.drawable.presence_online)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -165,32 +169,18 @@ class CameraStreamingService : Service() {
             .build()
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasCameraAndMicPermissions()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && standbyMedia && hasCameraAndMicPermissions()) {
                 try {
-                    // Acquire camera|microphone FGS capability while Activity is in foreground so swiping Recents keeps it eligible
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
+                    publishForeground(notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     )
-                    Log.i(TAG, "[${System.currentTimeMillis()}] Standby foreground started (CAMERA|MICROPHONE)")
                     return
                 } catch (e: SecurityException) {
-                    // Fallback to DATA_SYNC if started from background (e.g. boot)
+                    standbyMedia = false
                     Log.w(TAG, "[${System.currentTimeMillis()}] Background camera|mic FGS not eligible yet (${e.message}), falling back to DATA_SYNC")
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
-                }
-                startForeground(NOTIFICATION_ID, notification, fgsType)
-                Log.i(TAG, "[${System.currentTimeMillis()}] Standby foreground started (DATA_SYNC/NONE)")
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            publishForeground(notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (e: Exception) {
             Log.e(TAG, "[${System.currentTimeMillis()}] startStandbyForeground failed: ${e.message}", e)
         }
@@ -198,6 +188,7 @@ class CameraStreamingService : Service() {
 
     private fun startForegroundStreaming(viewerName: String): Boolean {
         createNotificationChannel()
+        locationStatus = locationReporter.status()
 
         val stopIntent = Intent(this, CameraStreamingService::class.java).apply {
             action = ACTION_STOP
@@ -215,7 +206,7 @@ class CameraStreamingService : Service() {
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("🔴 CamGuard Live Streaming")
-            .setContentText("Streaming live video/audio to: $viewerName")
+            .setContentText("Streaming video/audio to $viewerName" + locationNotificationText())
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -226,16 +217,13 @@ class CameraStreamingService : Service() {
 
         return try {
             lastForegroundError = null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val fgsTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
-                }
-                startForeground(NOTIFICATION_ID, notification, fgsTypes)
+            val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
             }
+            publishForeground(notification, types)
+            streamingViewer = viewerName
             true
         } catch (e: Exception) {
             // Android 14+ blocks promoting a closed background app to CAMERA/MICROPHONE FGS; stay online in standby
@@ -245,8 +233,48 @@ class CameraStreamingService : Service() {
         }
     }
 
+    private fun publishForeground(notification: Notification, types: Int) {
+        val sharing = locationStatus == "ready"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val locationType = if (sharing) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+                startForeground(NOTIFICATION_ID, notification, types or locationType)
+                locationForeground = sharing
+            } catch (e: SecurityException) {
+                if (!sharing) throw e
+                startForeground(NOTIFICATION_ID, notification, types)
+                locationForeground = false
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+            locationForeground = sharing
+        }
+        foregroundReady = true
+    }
+
+    private fun refreshLocation(force: Boolean = false) {
+        val status = locationReporter.status()
+        if (force || status != locationStatus || (status == "ready" && !locationForeground)) {
+            val viewer = streamingViewer
+            if (viewer == null) {
+                startStandbyForeground()
+            } else if (!startForegroundStreaming(viewer)) {
+                sessionManager.stopStreaming()
+            }
+        }
+        locationReporter.refresh(status, locationForeground)
+    }
+
+    private fun locationNotificationText() = when (locationStatus) {
+        "ready" -> " · Live location sharing enabled"
+        "off" -> ""
+        else -> " · Location sharing paused"
+    }
+
+    private fun standbyText() = "Waiting for a viewer" + locationNotificationText()
+
     private fun stopStreamingService() {
-        sendBroadcast(Intent(BROADCAST_STOP_STREAM))
+        sessionManager.stopStreaming()
         startStandbyForeground()
     }
 
@@ -254,6 +282,7 @@ class CameraStreamingService : Service() {
         Log.w(TAG, "[${System.currentTimeMillis()}] CameraStreamingService.onDestroy()")
         super.onDestroy()
         heartbeatJob?.cancel()
+        locationReporter.stop()
         serviceScope.cancel()
         try {
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
@@ -288,8 +317,9 @@ class CameraStreamingService : Service() {
         const val NOTIFICATION_ID = 4001
         const val ACTION_STOP = "com.remotestream.camera.ACTION_STOP"
         const val ACTION_STANDBY = "com.remotestream.camera.ACTION_STANDBY"
+        private const val ACTION_BOOT_STANDBY = "com.remotestream.camera.ACTION_BOOT_STANDBY"
+        private const val ACTION_REFRESH_LOCATION = "com.remotestream.camera.ACTION_REFRESH_LOCATION"
         const val ACTION_START_STREAM = "com.remotestream.camera.ACTION_START_STREAM"
-        const val BROADCAST_STOP_STREAM = "com.remotestream.camera.STOP_STREAM"
         const val EXTRA_VIEWER_NAME = "extra_viewer_name"
 
         @Volatile
@@ -299,10 +329,18 @@ class CameraStreamingService : Service() {
         var lastForegroundError: String? = null
             private set
 
-        fun startStandby(context: Context) {
+        fun startStandby(context: Context, fromBoot: Boolean = false) {
+            startService(context, if (fromBoot) ACTION_BOOT_STANDBY else ACTION_STANDBY)
+        }
+
+        fun refreshLocation(context: Context) {
+            startService(context, ACTION_REFRESH_LOCATION)
+        }
+
+        private fun startService(context: Context, serviceAction: String) {
             try {
                 val intent = Intent(context, CameraStreamingService::class.java).apply {
-                    action = ACTION_STANDBY
+                    action = serviceAction
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)

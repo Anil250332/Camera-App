@@ -1,13 +1,12 @@
 package com.remotestream.camera
 
 import android.Manifest
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -15,7 +14,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
-import com.remotestream.camera.service.CameraStreamingService
+import com.remotestream.camera.service.LocationReporter
 import com.remotestream.camera.ui.screens.MainScreen
 import com.remotestream.camera.ui.theme.RemoteCameraStreamerTheme
 import com.remotestream.camera.ui.viewmodel.CameraViewModel
@@ -23,12 +22,6 @@ import com.remotestream.camera.ui.viewmodel.CameraViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: CameraViewModel by viewModels()
-
-    private val stopBroadcastReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            viewModel.stopStreaming()
-        }
-    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -47,23 +40,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val locationPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (LocationReporter.hasForegroundPermission(this)) requestLocationAccess()
+    }
+
+    private val backgroundLocationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { viewModel.reconnectSignaling() }
+
+    private val callLogPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(this, "Call log access is unavailable. Check the app's Android permissions.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Register broadcast receiver for notification stop action
-        val filter = IntentFilter(CameraStreamingService.BROADCAST_STOP_STREAM)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stopBroadcastReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(stopBroadcastReceiver, filter)
-        }
 
         checkAndRequestPermissions()
 
         setContent {
             RemoteCameraStreamerTheme {
-                MainScreen(viewModel = viewModel)
+                MainScreen(
+                    viewModel = viewModel,
+                    onLocationPermissions = ::requestLocationAccess,
+                    onCallLogPermission = { callLogPermission.launch(Manifest.permission.READ_CALL_LOG) }
+                )
             }
+        }
+    }
+
+    private fun requestLocationAccess() {
+        when {
+            !LocationReporter.hasForegroundPermission(this) -> locationPermissions.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) !=
+                PackageManager.PERMISSION_GRANTED ->
+                backgroundLocationPermission.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            !LocationReporter.canShareInBackground(this) -> startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            )
         }
     }
 
@@ -89,11 +111,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val camOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (camOk && micOk) {
-            viewModel.reconnectSignaling()
-        }
+        viewModel.reconnectSignaling()
     }
 
     override fun onStop() {
@@ -101,11 +119,4 @@ class MainActivity : ComponentActivity() {
         Log.i("MainActivity", "[${System.currentTimeMillis()}] MainActivity.onStop() — socket remains in CameraStreamingService")
     }
 
-    override fun onDestroy() {
-        Log.i("MainActivity", "[${System.currentTimeMillis()}] MainActivity.onDestroy() — socket NOT disconnected")
-        super.onDestroy()
-        try {
-            unregisterReceiver(stopBroadcastReceiver)
-        } catch (_: Exception) {}
-    }
 }

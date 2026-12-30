@@ -3,14 +3,15 @@ package com.remotestream.camera.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.UserManager
 import android.util.Log
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action in BOOT_ACTIONS) {
+        if (action in BOOT_ACTIONS && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) {
             Log.i(TAG, "[${System.currentTimeMillis()}] Boot/update broadcast received: $action — starting standby service")
-            CameraStreamingService.startStandby(context)
+            CameraStreamingService.startStandby(context, fromBoot = true)
         }
     }
 

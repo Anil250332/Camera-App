@@ -10,13 +10,16 @@ class CameraApp : Application() {
         StreamSessionManager(this)
     }
 
-    override fun onCreate() {
-        super.onCreate()
-        instance = this
+    val webRtcInitialized: Unit by lazy {
         val initOptions = PeerConnectionFactory.InitializationOptions.builder(this)
             .setEnableInternalTracer(false)
             .createInitializationOptions()
         PeerConnectionFactory.initialize(initOptions)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
     }
 
     companion object {

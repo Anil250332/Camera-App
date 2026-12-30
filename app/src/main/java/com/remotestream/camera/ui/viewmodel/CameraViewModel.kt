@@ -28,7 +28,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val connectedViewer: StateFlow<ConnectedViewerInfo?> = manager.connectedViewer
     val qrCodeBitmap: StateFlow<Bitmap?> = manager.qrCodeBitmap
     val trustedViewersCount: StateFlow<Int> = manager.trustedViewersCount
+    val shareLocation = manager.shareLocation
+    val locationKey: String get() = manager.locationKey
+    val shareCallHistory = manager.shareCallHistory
+    val callHistoryKey: String get() = manager.callHistoryKey
 
+    fun setCallHistorySharing(enabled: Boolean) = manager.setCallHistorySharing(enabled)
+    fun setLocationSharing(enabled: Boolean) = manager.setLocationSharing(enabled)
     fun setServerUrl(url: String) = manager.setServerUrl(url)
     fun reconnectSignaling() = manager.ensureConnectedAndServiceRunning()
     fun approveStream(request: SessionRequestEvent, rememberForever: Boolean = false) =

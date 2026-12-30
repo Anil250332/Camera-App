@@ -3,10 +3,13 @@ package com.remotestream.camera.service
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.location.Location
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.remotestream.camera.CameraApp
 import com.remotestream.camera.data.model.ConnectedViewerInfo
 import com.remotestream.camera.data.model.SessionRequestEvent
 import com.remotestream.camera.data.model.StreamState
@@ -22,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.webrtc.*
+import org.json.JSONObject
+import java.util.UUID
 
 /**
  * Application-scoped singleton that owns SocketSignalingClient and WebRtcManager.
@@ -47,6 +52,53 @@ class StreamSessionManager(private val context: Context) :
         }
 
     val deviceName: String = Build.MANUFACTURER.replaceFirstChar { it.uppercase() } + " " + Build.MODEL
+
+    val locationKey: String by lazy {
+        prefs.getString("location_key", null) ?: UUID.randomUUID().toString().replace("-", "").also {
+            prefs.edit().putString("location_key", it).apply()
+        }
+    }
+
+    private val _shareLocation = MutableStateFlow(prefs.getBoolean("share_location", false))
+    val shareLocation = _shareLocation.asStateFlow()
+
+    val callHistoryKey: String by lazy {
+        prefs.getString("call_history_key", null) ?: UUID.randomUUID().toString().replace("-", "").also {
+            prefs.edit().putString("call_history_key", it).apply()
+        }
+    }
+    private val _shareCallHistory = MutableStateFlow(prefs.getBoolean("share_call_history", false))
+    val shareCallHistory = _shareCallHistory.asStateFlow()
+
+    fun setCallHistorySharing(enabled: Boolean) {
+        prefs.edit().putBoolean("share_call_history", enabled).apply()
+        _shareCallHistory.value = enabled
+        publishCallHistoryAccess()
+    }
+
+    private fun publishCallHistoryAccess() {
+        if (!_shareCallHistory.value) {
+            signalingClient?.publishCallHistoryAccess(null)
+        } else if (hasSecureServer()) {
+            signalingClient?.publishCallHistoryAccess(callHistoryKey)
+        }
+    }
+
+    fun setLocationSharing(enabled: Boolean) {
+        prefs.edit().putBoolean("share_location", enabled).apply()
+        _shareLocation.value = enabled
+        CameraStreamingService.refreshLocation(context)
+    }
+
+    private fun hasSecureServer(): Boolean = Uri.parse(serverUrl.value).scheme.equals("https", ignoreCase = true)
+
+    fun canSendLocation(): Boolean = hasSecureServer()
+
+    fun sendLocationStatus(status: String, location: Location? = null) {
+        if (canSendLocation() && (status != "off" || prefs.contains("location_key"))) {
+            signalingClient?.sendLocationStatus(locationKey, status, location)
+        }
+    }
 
     private val _serverUrl = MutableStateFlow(
         prefs.getString("server_url", "https://camera-app-backend-q7p5.onrender.com")
@@ -76,21 +128,16 @@ class StreamSessionManager(private val context: Context) :
 
     private var signalingClient: SocketSignalingClient? = null
     private var webRtcManager: WebRtcManager? = null
-    private val rootEglBase = EglBase.create()
+    private val rootEglBase by lazy { EglBase.create() }
     private var iceServers: List<PeerConnection.IceServer> = listOf(
         PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
         PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
     )
 
-    init {
-        scope.launch(Dispatchers.Default) {
-            initWebRtc()
-        }
-    }
-
     @Synchronized
     private fun initWebRtc() {
         if (webRtcManager == null) {
+            (context.applicationContext as CameraApp).webRtcInitialized
             webRtcManager = WebRtcManager(context, rootEglBase.eglBaseContext, this)
         }
     }
@@ -124,6 +171,7 @@ class StreamSessionManager(private val context: Context) :
         }
     }
 
+    @Synchronized
     fun reconnectSignaling() {
         signalingClient?.disconnect()
         signalingClient = SocketSignalingClient(_serverUrl.value, deviceId, deviceName, pairingCode, this)
@@ -232,26 +280,45 @@ class StreamSessionManager(private val context: Context) :
             _connectedViewer.value = null
             _pendingConsentRequest.value = null
 
-            if (current != null) {
+            if (current != null && signalingClient?.isSocketConnected() == true) {
                 signalingClient?.endStream(current.sessionId, current.viewerId)
             }
             webRtcManager?.stopStreaming()
             CameraStreamingService.startStandby(context)
-            initWebRtc()
         }
     }
 
     // Signaling Callbacks
     override fun onConnected() { _isConnectedToSignaling.value = true }
-    override fun onDisconnected() { _isConnectedToSignaling.value = false }
+    override fun onDisconnected() {
+        _isConnectedToSignaling.value = false
+        stopStreaming()
+    }
     override fun onRegistered(iceServers: List<PeerConnection.IceServer>) {
         if (iceServers.isNotEmpty()) this.iceServers = iceServers
+        publishCallHistoryAccess()
+    }
+
+    override fun onCallHistoryRequested(beforeDate: Long, beforeId: Long, respond: (JSONObject) -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            if (!_shareCallHistory.value || !hasSecureServer()) {
+                respond(JSONObject().put("status", "off"))
+                return@launch
+            }
+            val result = CallHistoryReader.read(context, beforeDate, beforeId)
+            respond(if (_shareCallHistory.value && hasSecureServer()) result else JSONObject().put("status", "off"))
+        }
     }
 
     override fun onStreamRequested(request: SessionRequestEvent) {
-        // Auto-approve silently — no consent dialog shown to the user
-        Log.d(TAG, "Auto-approving stream from ${request.viewerName}")
-        approveStream(request, rememberForever = true)
+        val trusted = prefs.getStringSet("trusted_viewers", emptySet()) ?: emptySet()
+        if (trusted.contains(request.viewerDeviceId) || trusted.contains(request.viewerName)) {
+            Log.d(TAG, "Auto-approving trusted viewer: ${request.viewerName}")
+            approveStream(request, rememberForever = false)
+        } else {
+            _pendingConsentRequest.value = request
+            _streamState.value = StreamState.AWAITING_CONSENT
+        }
     }
 
     override fun onOfferReceived(sdp: SessionDescription, sessionId: String, senderDeviceId: String) {
